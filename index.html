@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>Laufband</title>
+<!-- Version 2026-12-08: Programm-Makro „Programm: Gehen 28 Min“ -->
 <style>
   :root { --bg:#111; --card:#1e1e1e; --fg:#f2f2f2; --mut:#999; --acc:#2a9d8f; --red:#e63946; --yel:#e9c46a; }
   * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
@@ -30,6 +31,25 @@
   .pre { font-size:19px; padding:14px 0; }
   #connect { width:100%; background:var(--acc); margin-top:10px; }
   #hint { font-size:13px; color:var(--mut); margin-top:16px; line-height:1.4; }
+  .prog { background:var(--card); border-radius:18px; padding:12px; margin:14px 0 10px; }
+  .prog h2 { font-size:15px; color:var(--mut); font-weight:600; margin:0 0 8px; text-transform:uppercase; letter-spacing:.5px; }
+  .progbtn { width:100%; background:#3a5a8c; font-size:21px; }
+  .progbtn small { display:block; font-size:13px; font-weight:400; opacity:.8; margin-top:3px; }
+  #progRun { display:none; }
+  #progName { text-align:center; font-size:17px; font-weight:600; margin-bottom:8px; }
+  #progStep { text-align:center; font-size:22px; font-weight:600; margin:4px 0 10px; }
+  .pstats { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .pstats .stat b { font-size:40px; }
+  #progNextLabel { display:block; text-wrap:balance; }
+  .pbar { height:8px; background:#333; border-radius:4px; margin:12px 0; overflow:hidden; }
+  #progBar { height:100%; width:0; background:var(--acc); }
+  #progAbort { width:100%; font-size:26px; padding:24px 0; }
+  #progMsg { display:none; text-align:center; font-size:17px; font-weight:600; border-radius:12px; padding:10px; margin-bottom:10px; }
+  #progMsg.ok { display:block; background:#1f4d45; }
+  #progMsg.warn { display:block; background:#6b4f12; }
+  #progMsg.err { display:block; background:#7a1f28; }
+  #progWake { font-size:13px; color:var(--mut); text-align:center; margin-top:10px; line-height:1.4; }
+  #progWake.bad { color:#111; background:var(--yel); font-weight:600; border-radius:10px; padding:8px; font-size:15px; }
 </style>
 </head>
 <body>
@@ -56,6 +76,23 @@
   <button class="ctl stop" id="stop">Stopp</button>
 </div>
 
+<div class="prog" id="prog">
+  <h2>Programme</h2>
+  <div id="progMsg"></div>
+  <div id="progIdle"><div id="progList"></div></div>
+  <div id="progRun">
+    <div id="progName"></div>
+    <div id="progStep">–</div>
+    <div class="pstats">
+      <div class="stat"><b id="progNext">–:––</b><span id="progNextLabel">Nächster Schritt in</span></div>
+      <div class="stat"><b id="progLeft">–:––</b><span>Restzeit gesamt</span></div>
+    </div>
+    <div class="pbar"><div id="progBar"></div></div>
+    <button class="stop" id="progAbort">Programm abbrechen</button>
+    <div id="progWake"></div>
+  </div>
+</div>
+
 <div class="stats">
   <div class="stat"><b id="dist">–</b><span>Strecke (km)</span></div>
   <div class="stat"><b id="time">–</b><span>Zeit</span></div>
@@ -79,9 +116,6 @@ PRESETS.forEach(p => {
 });
 document.querySelectorAll('[data-d]').forEach(b =>
   b.onclick = () => setSpeed((target ?? current ?? 2.0) + parseFloat(b.dataset.d)));
-$('start').onclick = () => send([0x07]);
-$('pause').onclick = () => send([0x08, 0x02]);
-$('stop').onclick  = () => send([0x08, 0x01]);
 $('connect').onclick = connect;
 document.querySelector('h1').onclick = () => { const r = $('raw'); r.style.display = r.style.display ? '' : 'none'; };
 enable(false);
@@ -94,7 +128,7 @@ async function connect() {
   try {
     status('suche …');
     dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }] });
-    dev.addEventListener('gattserverdisconnected', () => { cp = null; enable(false); status('getrennt'); $('connect').style.display = ''; });
+    dev.addEventListener('gattserverdisconnected', () => { cp = null; enable(false); status('getrennt'); $('connect').style.display = ''; onDisconnected(); });
     const srv = await (await dev.gatt.connect()).getPrimaryService(SVC);
     try {
       const r = new DataView((await (await srv.getCharacteristic(RANGE)).readValue()).buffer);
@@ -115,20 +149,202 @@ async function connect() {
 }
 
 function send(bytes) {
-  if (!cp) return;
-  busy = busy.then(() => cp.writeValue(new Uint8Array(bytes))).catch(async e => {
-    // Steuerung evtl. verloren: neu anfordern und einmal wiederholen
-    try { await cp.writeValue(new Uint8Array([0x00])); await cp.writeValue(new Uint8Array(bytes)); }
-    catch (e2) { status('Fehler: ' + e2.message); }
+  if (!cp) return Promise.resolve(false);
+  const job = busy.catch(() => {}).then(async () => {
+    try { await cp.writeValue(new Uint8Array(bytes)); return true; }
+    catch (e) {
+      // Steuerung evtl. verloren: neu anfordern und einmal wiederholen
+      try { await cp.writeValue(new Uint8Array([0x00])); await cp.writeValue(new Uint8Array(bytes)); return true; }
+      catch (e2) { status('Fehler: ' + e2.message); return false; }
+    }
   });
-  return busy;
+  busy = job;
+  return job;
 }
+
+// ===== Programme (Makros) =====
+// Zeiten "t" in Sekunden ab Programmstart. Aktion: {start:true}, {kmh:x} oder {stop:true}.
+// Neues Programm: einfach einen weiteren Eintrag mit eigener Schrittliste ergänzen.
+const PROGRAMME = [
+  {
+    name: 'Programm: Gehen 28 Min',
+    steps: [
+      { t: 0,               start: true, text: 'Laufband starten' },
+      { t: 4,               kmh: 6.0,    text: '6,0 km/h' },
+      { t: 4 + 25 * 60,     kmh: 5.0,    text: '5,0 km/h' },
+      { t: 4 + 26 * 60,     kmh: 4.0,    text: '4,0 km/h' },
+      { t: 4 + 27 * 60,     kmh: 3.0,    text: '3,0 km/h' },
+      { t: 4 + 28 * 60,     stop: true,  text: 'Laufband stoppen' },
+    ],
+  },
+];
+const PROG_MAX_KMH = 6.0;   // Programme gehen nie über 6 km/h (Sicherheitsgrenze: darüber nur mit hochgeklappten Bügeln)
+let prog = null;            // laufendes Programm oder null
+let progTimer = null, progBusy = false, wakeLock = null;
+
+const fmtClock = sec => { sec = Math.max(0, Math.ceil(sec - 1e-6)); return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0'); };
+const stepText = st => st.text || (st.start ? 'Laufband starten' : st.stop ? 'Laufband stoppen' : fmt(st.kmh) + ' km/h');
+const progDuration = p => p.steps.length ? p.steps[p.steps.length - 1].t : 0;
+
+PROGRAMME.forEach(p => {
+  const b = document.createElement('button');
+  b.className = 'ctl progbtn';
+  b.innerHTML = '';
+  b.appendChild(document.createTextNode(p.name));
+  const sm = document.createElement('small');
+  const sp = p.steps.filter(x => x.kmh != null).map(x => fmt(x.kmh)).join(' → ');
+  const d = progDuration(p), dm = Math.floor(d / 60), ds = Math.round(d % 60);
+  sm.textContent = 'Dauer ' + dm + ' Min' + (ds ? ' ' + ds + ' Sek' : '') + (sp ? ' · ' + sp + ' km/h' : '');
+  b.appendChild(sm);
+  b.onclick = () => startProgram(p);
+  b.disabled = !cp;
+  $('progList').appendChild(b);
+});
+$('progAbort').onclick = () => abortProgram('Programm abgebrochen – Laufband gestoppt.');
+
+// Normale Knöpfe: Stopp beendet auch das Programm; Tempo-Knöpfe/Start/Pause übernehmen die Kontrolle (Programm endet ohne Stopp)
+$('stop').onclick  = () => { if (prog) finishProgram('Programm durch „Stopp“ beendet.', 'warn'); send([0x08, 0x01]); };
+$('start').onclick = () => { if (prog) finishProgram('Programm beendet, weil „Start“ gedrückt wurde. Das Laufband läuft weiter.', 'warn'); send([0x07]); };
+$('pause').onclick = () => { if (prog) finishProgram('Programm beendet, weil „Pause“ gedrückt wurde.', 'warn'); send([0x08, 0x02]); };
+document.querySelectorAll('#presets button, [data-d]').forEach(b =>
+  b.addEventListener('click', () => { if (prog) finishProgram('Programm beendet, weil das Tempo von Hand geändert wurde. Das Laufband läuft weiter.', 'warn'); }, true));
+
+function progMsg(text, kind) {
+  const m = $('progMsg');
+  m.textContent = text || '';
+  m.className = text ? (kind || 'ok') : '';
+}
+function progShow(running) {
+  $('progRun').style.display = running ? 'block' : 'none';
+  $('progIdle').style.display = running ? 'none' : 'block';
+}
+
+async function startProgram(p) {
+  if (prog) return;
+  if (!cp) { progMsg('Bitte zuerst mit dem Laufband verbinden.', 'warn'); return; }
+  progMsg('');
+  prog = { p, t0: Date.now(), next: 0 };
+  $('progName').textContent = p.name;
+  progShow(true);
+  await acquireWakeLock();
+  if (!prog) return;
+  prog.t0 = Date.now();
+  progTimer = setInterval(progTick, 250);
+  progTick();
+}
+
+function progElapsed() { return prog ? (Date.now() - prog.t0) / 1000 : 0; }
+
+async function progTick() {
+  if (!prog || progBusy) return;
+  progBusy = true;
+  const me = prog;
+  try {
+    const steps = me.p.steps, el = progElapsed();
+    // alle fälligen Schritte einsammeln (Zeitpunkt gegen die Startzeit, nichts summiert sich auf)
+    const due = [];
+    while (me.next < steps.length && el >= steps[me.next].t) due.push(steps[me.next++]);
+    if (due.length) {
+      // Wurde die Seite zwischendurch angehalten, nur den zuletzt fälligen Zustand herstellen
+      const todo = [];
+      const last = due[due.length - 1];
+      if (last.stop) todo.push(last);
+      else {
+        if (due.some(x => x.start)) todo.push(due.find(x => x.start));
+        const speeds = due.filter(x => x.kmh != null);
+        if (speeds.length) todo.push(speeds[speeds.length - 1]);
+      }
+      for (const st of todo) {
+        const ok = await execStep(st);
+        if (prog !== me) return;          // zwischendurch abgebrochen / getrennt
+        if (!ok) { await programError('Befehl „' + stepText(st) + '“ ist fehlgeschlagen (auch beim 2. Versuch).'); return; }
+      }
+      if (last.stop) { finishProgram('Programm beendet – Laufband gestoppt.', 'ok'); return; }
+    }
+    renderProgram();
+  } finally { progBusy = false; }
+}
+
+async function execStep(st) {
+  if (!cp) return false;
+  if (st.start) return (await send([0x07])) === true;
+  if (st.stop)  return (await send([0x08, 0x01])) === true;
+  if (st.kmh != null) return (await setSpeed(Math.min(st.kmh, PROG_MAX_KMH))) === true;
+  return true;
+}
+
+function renderProgram() {
+  if (!prog) return;
+  const steps = prog.p.steps, n = prog.next, el = progElapsed(), total = progDuration(prog.p);
+  const cur = n > 0 ? steps[n - 1] : null, nx = n < steps.length ? steps[n] : null;
+  $('progStep').textContent = 'Schritt ' + n + '/' + steps.length + (cur ? ': ' + stepText(cur) : '');
+  if (nx) {
+    $('progNextLabel').textContent = nx.stop ? 'bis zum Stopp' : 'bis ' + stepText(nx);
+    $('progNext').textContent = fmtClock(nx.t - el);
+  } else {
+    $('progNextLabel').textContent = 'Nächster Schritt';
+    $('progNext').textContent = '–:––';
+  }
+  $('progLeft').textContent = fmtClock(total - el);
+  $('progBar').style.width = (total ? Math.min(100, el / total * 100) : 0) + '%';
+}
+
+function finishProgram(text, kind) {
+  if (progTimer) { clearInterval(progTimer); progTimer = null; }
+  prog = null;
+  releaseWakeLock();
+  progShow(false);
+  progMsg(text, kind);
+}
+
+async function abortProgram(text) {
+  if (!prog) return;
+  finishProgram(text, 'warn');
+  const ok = (await send([0x08, 0x01])) === true;
+  if (!ok) progMsg('Programm abgebrochen, aber der Stopp-Befehl kam nicht an. Bitte Stopp am Laufband drücken!', 'err');
+}
+
+async function programError(text) {
+  finishProgram(text + ' Programm angehalten – es wird versucht, das Laufband zu stoppen.', 'err');
+  const ok = (await send([0x08, 0x01])) === true;
+  progMsg(text + (ok ? ' Programm angehalten, Laufband gestoppt.' : ' Programm angehalten, aber der Stopp-Befehl kam nicht an. Bitte Stopp am Laufband drücken!'), 'err');
+}
+
+function onDisconnected() {
+  if (prog) finishProgram('Verbindung zum Laufband abgebrochen – Programm angehalten! Das Laufband kann noch laufen. Bitte prüfen und ggf. am Laufband stoppen, dann neu verbinden.', 'err');
+}
+
+// Bildschirm wach halten
+async function acquireWakeLock() {
+  const w = $('progWake');
+  w.className = '';
+  try {
+    if ('wakeLock' in navigator) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+      w.textContent = 'Bildschirm wird wach gehalten. Bluefy trotzdem im Vordergrund lassen.';
+      return;
+    }
+  } catch (e) { wakeLock = null; }
+  w.className = 'bad';
+  w.textContent = 'Achtung: Der Bildschirm wird nicht automatisch wach gehalten. Bitte Display an lassen und Bluefy im Vordergrund lassen, sonst kann das Programm stehen bleiben.';
+}
+function releaseWakeLock() {
+  if (wakeLock) { try { wakeLock.release(); } catch (e) {} wakeLock = null; }
+  $('progWake').textContent = ''; $('progWake').className = '';
+}
+document.addEventListener('visibilitychange', async () => {
+  if (document.visibilityState === 'visible' && prog) {
+    if (!wakeLock) await acquireWakeLock();
+    progTick();   // verpasste Zeitpunkte sofort anhand der Startzeit nachholen
+  }
+});
 
 function setSpeed(v) {
   v = Math.round(Math.min(maxS, Math.max(minS, v)) * 10) / 10;
   target = v; $('target').textContent = 'Ziel: ' + fmt(v) + ' km/h';
   const raw = Math.round(v * 100);
-  send([0x02, raw & 0xff, raw >> 8]);
+  return send([0x02, raw & 0xff, raw >> 8]);
 }
 
 function parseData(dv) {
