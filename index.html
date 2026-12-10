@@ -43,7 +43,10 @@
   #progNextLabel { display:block; text-wrap:balance; }
   .pbar { height:8px; background:#333; border-radius:4px; margin:12px 0; overflow:hidden; }
   #progBar { height:100%; width:0; background:var(--acc); }
-  #progAbort { width:100%; font-size:26px; padding:24px 0; }
+  .progbtns { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  #progAbort { width:100%; font-size:24px; padding:24px 4px; }
+  #progCool { width:100%; font-size:24px; padding:24px 4px; background:#f4a261; color:#111; }
+  #progCool small, #progAbort small { display:block; font-size:13px; font-weight:500; opacity:.85; margin-top:4px; }
   #progMsg { display:none; text-align:center; font-size:17px; font-weight:600; border-radius:12px; padding:10px; margin-bottom:10px; }
   #progMsg.ok { display:block; background:#1f4d45; }
   #progMsg.warn { display:block; background:#6b4f12; }
@@ -96,7 +99,10 @@
       <div class="stat"><b id="progLeft">–:––</b><span>Restzeit gesamt</span></div>
     </div>
     <div class="pbar"><div id="progBar"></div></div>
-    <button class="stop" id="progAbort">Programm abbrechen</button>
+    <div class="progbtns">
+      <button id="progCool">Gezielt beenden<small>Auslauf: 3 Min langsamer</small></button>
+      <button class="stop" id="progAbort">Programm abbrechen<small>sofort stoppen</small></button>
+    </div>
     <div id="progWake"></div>
   </div>
 </div>
@@ -228,6 +234,9 @@ function send(bytes) {
 const PROGRAMME = [
   {
     name: 'Programm: Gehen 28 Min',
+    // Erster Schritt der Auslauf-Sequenz („Gezielt beenden“ springt hierhin). Ohne Angabe:
+    // der Tempo-Schritt, der 3 Minuten vor dem Ende liegt.
+    cooldownStepIndex: 2,
     steps: [
       { t: 0,               start: true, text: 'Laufband starten' },
       { t: 4,               kmh: 6.0,    text: '6,0 km/h' },
@@ -261,6 +270,7 @@ PROGRAMME.forEach(p => {
   $('progList').appendChild(b);
 });
 $('progAbort').onclick = () => abortProgram('Programm abgebrochen – Laufband gestoppt.');
+$('progCool').onclick = () => startCooldown();
 
 // Normale Knöpfe: Stopp beendet auch das Programm; Tempo-Knöpfe/Start/Pause übernehmen die Kontrolle (Programm endet ohne Stopp)
 $('stop').onclick  = () => { if (prog) finishProgram('Programm durch „Stopp“ beendet.', 'warn'); send([0x08, 0x01]); };
@@ -283,7 +293,7 @@ async function startProgram(p) {
   if (prog) return;
   if (!cp) { progMsg('Bitte zuerst mit dem Laufband verbinden.', 'warn'); return; }
   progMsg('');
-  prog = { p, t0: Date.now(), next: 0 };
+  prog = { p, t0: Date.now(), next: 0, shift: 0 };
   $('progName').textContent = p.name;
   progShow(true);
   await acquireWakeLock();
@@ -293,7 +303,40 @@ async function startProgram(p) {
   progTick();
 }
 
-function progElapsed() { return prog ? (Date.now() - prog.t0) / 1000 : 0; }
+// shift = vorgespulte Sekunden (durch „Gezielt beenden“). Alle Schrittzeiten werden gegen
+// diese Programmzeit geprüft, daher stimmen Countdown, Restzeit und Nachholen nach App-Wechsel.
+function progElapsed() { return prog ? (Date.now() - prog.t0) / 1000 + (prog.shift || 0) : 0; }
+
+// Index des ersten Auslauf-Schritts
+function cooldownIndex(p) {
+  if (p.cooldownStepIndex != null) return p.cooldownStepIndex;
+  const total = progDuration(p);
+  for (let i = 0; i < p.steps.length; i++)
+    if (p.steps[i].kmh != null && Math.abs((total - p.steps[i].t) - 180) < 0.5) return i;
+  for (let i = 0; i < p.steps.length; i++)
+    if (p.steps[i].kmh != null && total - p.steps[i].t <= 180.5) return i;
+  return -1;
+}
+function inCooldown(pr) {
+  const idx = cooldownIndex(pr.p);
+  return idx < 0 || progElapsed() >= pr.p.steps[idx].t - 0.01;
+}
+function updateCooldownBtn() {
+  const b = $('progCool');
+  if (!prog) return;
+  const idx = cooldownIndex(prog.p);
+  b.style.display = idx < 0 ? 'none' : '';
+  b.disabled = inCooldown(prog);
+}
+async function startCooldown() {
+  if (!prog || inCooldown(prog)) return;
+  const idx = cooldownIndex(prog.p);
+  const target = prog.p.steps[idx].t;
+  prog.shift = (prog.shift || 0) + (target - progElapsed());
+  prog.next = idx;            // Auslauf-Schritt (5,0 km/h) ist jetzt fällig
+  updateCooldownBtn();
+  await progTick();           // sofort 5,0 km/h senden (Mindesttempo-Logik bleibt erhalten)
+}
 
 async function progTick() {
   if (!prog || progBusy) return;
@@ -347,6 +390,7 @@ function renderProgram() {
   }
   $('progLeft').textContent = fmtClock(total - el);
   $('progBar').style.width = (total ? Math.min(100, el / total * 100) : 0) + '%';
+  updateCooldownBtn();
 }
 
 function finishProgram(text, kind) {
